@@ -6,6 +6,7 @@ format:
   html:
     toc: true
     code-overflow: wrap
+    embed-resources: true
 editor: visual
 theme:
   dark: darkly
