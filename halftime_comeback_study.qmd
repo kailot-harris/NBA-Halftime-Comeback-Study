@@ -1,0 +1,596 @@
+---
+title: "NBA Halftime Comebacks - Team Trait or Chance?"
+author: "Kailot C. Harris"
+date: "2026/12/13"
+format:
+  html:
+    toc: true
+    code-overflow: wrap
+editor: visual
+theme:
+  dark: darkly
+  light: flatly
+---
+
+# Introduction and Overview
+
+In this project, the objective is to answer a question posed by Professor Catlin: which NBA teams are more likely to come back in the second half when trailing at halftime, and is that a team trait beyond overall strength? The data is sourced from the `sportsdataverse` [hoopR-nba-data](https://github.com/sportsdataverse/hoopR-nba-data) repository on GitHub, which hosts ESPN play-by-play and schedules as parquet files. The completed seasons 2016-17 through 2025-26 are used to build the expectation (the halted 2019-20 season is left out), and the current 2026-27 season is measured against it.
+
+Anticipated challenges involve the size of the play-by-play files, scoreboard values that are not reliable on every row, and the small number of games in which a single team trails at halftime within one season. The last of these matters the most, because a team can look like a "comeback team" for a season purely by chance.
+
+# Approach
+
+1.  Import schedules and play-by-play from GitHub raw files, caching a local copy so that each download happens once.
+2.  Reduce each game to its halftime score and final score, checking the final score against the schedule.
+3.  Rate team strength before every game with an Elo rating.
+4.  Model what was expected to happen in the second half, given:
+    1.  the halftime margin,
+    2.  the strength of both teams, and
+    3.  home court.
+5.  Compare each team's actual comebacks with the expected comebacks.
+6.  Test whether that difference is repeatable with split-half reliability, season to season agreement, and a simulation of chance.
+
+# Codebase
+
+The `tidyverse` handles the tidying and plotting, `arrow` reads the parquet files, and `knitr` prints the tables. A `theme_standard()` function is defined so that every plot shares one look.
+
+```{r}
+#| label: setup
+#| echo: true
+#| warning: false
+#| message: false
+
+library(tidyverse)
+library(arrow)
+library(knitr)
+
+theme_standard <- function(){
+  theme_minimal() +
+    theme(plot.title.position = "panel", plot.caption.position = "panel",
+          plot.title = element_text(size = 15, face = "bold"),
+          plot.subtitle = element_text(size = 13, face = "italic"),
+          axis.text.y = element_text(size = 11, face = "bold"),
+          axis.text.x = element_text(size = 11, face = "bold"),
+          axis.title.y = element_text(size = 12, face = "bold"),
+          axis.title.x = element_text(size = 12, face = "bold"),
+          legend.position = "bottom")
+}
+
+past_seasons   <- c(2017:2019, 2021:2026)   # season end years used to fit
+current_season <- 2027                      # 2026-27, measured but never fitted
+cutoff         <- as.Date("2026-12-08")     # keeps the current season reproducible
+nba_teams <- c("ATL","BKN","BOS","CHA","CHI","CLE","DAL","DEN","DET","GS","HOU","IND",
+               "LAC","LAL","MEM","MIA","MIL","MIN","NO","NY","OKC","ORL","PHI","PHX",
+               "POR","SA","SAC","TOR","UTAH","WSH")
+data_source <- "Data sourced from sportsdataverse/hoopR-nba-data (ESPN) on GitHub."
+```
+
+## Importing Data from GitHub
+
+The `download_if_missing()` function follows a local caching pattern: a parquet file is downloaded from the GitHub raw URL only when it does not already exist in the `data/raw` folder. Seasons are labelled by the year in which they end, so `2027` is the 2026-27 season.
+
+```{r}
+#| label: import-functions
+#| echo: true
+
+raw_url <- "https://raw.githubusercontent.com/sportsdataverse/hoopR-nba-data/main/nba"
+dir.create("data/raw", recursive = TRUE, showWarnings = FALSE)
+
+download_if_missing <- function(folder, file) {
+  path <- file.path("data/raw", file)
+  if (!file.exists(path)) {
+    download.file(paste(raw_url, folder, file, sep = "/"), path, mode = "wb", quiet = TRUE)
+  }
+  path
+}
+
+load_schedule <- function(season) {
+  path <- download_if_missing("schedules/parquet", sprintf("nba_schedule_%d.parquet", season))
+  read_parquet(path) |> mutate(season = season)
+}
+
+load_pbp <- function(season) {
+  path <- download_if_missing("pbp/parquet", sprintf("play_by_play_%d.parquet", season))
+  read_parquet(path, col_select = c("game_id", "season_type", "period_number", "home_score",
+                                    "away_score", "sequence_number", "game_date", "type_text",
+                                    "home_team_abbrev", "away_team_abbrev"))
+}
+```
+
+Schedules are imported for every season from 2015-16 onward, because Elo ratings need a history to carry forward. Only completed regular season games between two NBA teams are kept, which removes the All-Star and exhibition games.
+
+```{r}
+#| label: import-schedules
+#| echo: true
+#| warning: false
+#| message: false
+
+schedules <- map(2016:2026, \(s) {
+  load_schedule(s) |>
+    filter(season_type == 2, status_type_completed,
+           home_abbreviation %in% nba_teams, away_abbreviation %in% nba_teams) |>
+    transmute(season, game_id = as.character(game_id),
+              game_date = as.Date(substr(as.character(date), 1, 10)),
+              home = home_abbreviation, away = away_abbreviation,
+              home_pts = as.numeric(home_score), away_pts = as.numeric(away_score),
+              neutral = neutral_site %in% TRUE)
+}) |> list_rbind()
+
+neutral_ids <- c(schedules$game_id[schedules$neutral],
+                 load_schedule(current_season) |>
+                   filter(neutral_site %in% TRUE) |> pull(game_id) |> as.character())
+```
+
+## Tidying and Pruning Data
+
+The play-by-play has hundreds of rows per game, and only two moments are needed: the score at the end of the second quarter and the score at the end of the game. Taking the last row of each period would seem sufficient, but ESPN sometimes appends late substitution rows with stale scores after the period has ended. To solve this, the score is read from the `End Period` and `End Game` marker rows.
+
+```{r}
+#| label: game-state-function
+#| echo: true
+#| code-fold: true
+#| code-summary: "Show the game_states() function"
+
+# Score (home, away) on the marker row; the highest score seen if there is no marker.
+score_at <- function(g, rows, period, marker) {
+  if (!length(rows)) return(c(NA_real_, NA_real_))
+  mk <- rows[g$type_text[rows] %in% marker & g$period_number[rows] == period]
+  if (length(mk)) {
+    r <- mk[length(mk)]
+    return(c(g$home_score[r], g$away_score[r]))
+  }
+  c(max(g$home_score[rows], na.rm = TRUE), max(g$away_score[rows], na.rm = TRUE))
+}
+
+# One row per regular season game: halftime score and final score.
+game_states <- function(pbp) {
+  p <- pbp |>
+    filter(season_type == 2, home_team_abbrev %in% nba_teams, away_team_abbrev %in% nba_teams) |>
+    mutate(seq = as.numeric(sequence_number),
+           period_number = as.integer(period_number),
+           home_score = as.numeric(home_score),
+           away_score = as.numeric(away_score)) |>
+    arrange(game_id, period_number, seq) |>
+    as.data.frame()
+  map(split(p, p$game_id), \(g) {
+    h <- score_at(g, which(g$period_number <= 2), 2, "End Period")
+    f <- score_at(g, seq_len(nrow(g)), max(g$period_number), "End Game")
+    data.frame(game_id = as.character(g$game_id[1]), game_date = as.Date(g$game_date[1]),
+               home = g$home_team_abbrev[1], away = g$away_team_abbrev[1],
+               ht_home = h[1], ht_away = h[2], final_home = f[1], final_away = f[2],
+               periods = max(g$period_number))
+  }) |>
+    list_rbind() |>
+    filter(!is.na(ht_home), periods >= 4, final_home != final_away)
+}
+```
+
+A second check compares every final score from the play-by-play against the final score on the schedule. Games that disagree are dropped and counted rather than repaired.
+
+```{r}
+#| label: build-states
+#| echo: true
+#| warning: false
+#| message: false
+
+states_raw <- map(c(past_seasons, current_season), \(s) {
+  load_pbp(s) |> game_states() |> mutate(season = s)
+}) |>
+  list_rbind() |>
+  filter(season != current_season | game_date <= cutoff)
+
+checked <- states_raw |>
+  left_join(schedules |> select(game_id, sched_home = home_pts, sched_away = away_pts),
+            by = "game_id") |>
+  mutate(mismatch = season != current_season &
+           (is.na(sched_home) | final_home != sched_home | final_away != sched_away))
+
+states <- checked |> filter(!mismatch) |> select(-sched_home, -sched_away, -mismatch)
+```
+
+```{r}
+#| label: tbl-games
+#| tbl-cap: "Games used by season"
+#| echo: true
+
+checked |>
+  group_by(season) |>
+  summarise(`Play-by-play games` = n(),
+            `Score mismatches dropped` = sum(mismatch),
+            `Games used` = sum(!mismatch),
+            `Tied at half` = sum(!mismatch & ht_home == ht_away),
+            Through = max(game_date)) |>
+  rename(`Season (end year)` = season) |>
+  kable()
+```
+
+@tbl-games shows that very few games are lost to the score check, so the data set is close to complete for every season.
+
+## Rating Team Strength with Elo
+
+Trailing by ten points means something different for a title contender than for a rebuilding team, so a measure of strength before each game is required. An Elo rating is used: every team starts at 1500, gains or loses points after each game (more for larger margins), receives 100 points of home court advantage, and keeps 75% of its distance from 1500 between seasons.
+
+```{r}
+#| label: elo-function
+#| echo: true
+#| code-fold: true
+#| code-summary: "Show the run_elo() function"
+
+run_elo <- function(results, k = 20, hca = 100, carry = 0.75, mean_elo = 1500) {
+  rating <- setNames(rep(mean_elo, length(nba_teams)), nba_teams)
+  out <- list()
+  for (s in sort(unique(results$season))) {
+    if (length(out)) rating <- carry * rating + (1 - carry) * mean_elo
+    g <- results |> filter(season == s) |> arrange(game_date, game_id)
+    pre_home <- pre_away <- numeric(nrow(g))
+    for (i in seq_len(nrow(g))) {
+      h <- g$home[i]; a <- g$away[i]
+      edge <- if (g$neutral[i]) 0 else hca
+      rh <- rating[[h]]; ra <- rating[[a]]
+      expected <- 1 / (1 + 10^(-(rh + edge - ra) / 400))
+      margin <- g$home_pts[i] - g$away_pts[i]
+      winner_diff <- if (margin > 0) rh + edge - ra else ra - rh - edge
+      multiplier <- (abs(margin) + 3)^0.8 / (7.5 + 0.006 * winner_diff)
+      shift <- k * multiplier * (as.numeric(margin > 0) - expected)
+      pre_home[i] <- rh; pre_away[i] <- ra
+      rating[h] <- rh + shift; rating[a] <- ra - shift
+    }
+    out[[as.character(s)]] <- tibble(game_id = g$game_id, home_elo = pre_home, away_elo = pre_away)
+  }
+  list_rbind(out)
+}
+```
+
+The current season has its results taken from the play-by-play, and then every game is turned into two rows, one for each team, so that halftime margins are always read from the team's own side. The column `pre_margin` expresses the Elo gap in points (28 Elo points is treated as one point of margin).
+
+```{r}
+#| label: team-games
+#| echo: true
+#| warning: false
+#| message: false
+
+current_results <- states |>
+  filter(season == current_season) |>
+  transmute(season, game_id, game_date, home, away,
+            home_pts = final_home, away_pts = final_away, neutral = game_id %in% neutral_ids)
+
+elo <- run_elo(bind_rows(schedules, current_results))
+games <- states |> inner_join(elo, by = "game_id")
+
+team_side <- function(df, is_home) {
+  side <- if (is_home) 1 else -1
+  df |>
+    transmute(season, game_id, game_date,
+              team = if (is_home) home else away,
+              opponent = if (is_home) away else home,
+              venue_sign = if_else(game_id %in% neutral_ids, 0, side),
+              ht_margin = side * (ht_home - ht_away),
+              final_margin = side * (final_home - final_away),
+              sh_margin = final_margin - ht_margin,
+              win = as.integer(final_margin > 0),
+              pre_margin = (side * (home_elo - away_elo) + 100 * venue_sign) / 28)
+}
+
+team_games <- bind_rows(team_side(games, TRUE), team_side(games, FALSE)) |>
+  mutate(state = case_when(ht_margin < 0 ~ "trailing", ht_margin > 0 ~ "leading", TRUE ~ "tied"))
+```
+
+## Modeling the Expectation
+
+Two models are fit: a logistic regression for the chance to win, and a linear regression for the second-half margin. Both use the halftime margin, the halftime margin cubed (so that the effect can bend for large leads), the pre-game strength gap, and the venue. Only one row per game is used in fitting so that no game counts twice. No intercept is included, so the two teams' chances in any game add to 100%.
+
+```{r}
+#| label: model-functions
+#| echo: true
+
+design <- function(df) {
+  cbind(halftime = df$ht_margin, halftime_cubed = df$ht_margin^3 / 100,
+        pre_game = df$pre_margin, venue = df$venue_sign)
+}
+
+fit_expectation <- function(df) {
+  one <- df |> filter(team < opponent)
+  list(win = glm.fit(design(one), one$win, family = binomial())$coefficients,
+       margin = lm.fit(design(one), one$sh_margin)$coefficients)
+}
+
+predict_expectation <- function(fit, df) {
+  df |> mutate(p_win = as.numeric(plogis(design(df) %*% fit$win)),
+               exp_sh = as.numeric(design(df) %*% fit$margin))
+}
+```
+
+To keep the test honest, each past season is predicted by a model fit on the *other* eight seasons (leave one season out), and the current season is predicted by a model fit on all nine past seasons.
+
+```{r}
+#| label: predictions
+#| echo: true
+
+past <- map(past_seasons, \(s) {
+  fit <- fit_expectation(filter(team_games, season != s, season != current_season))
+  predict_expectation(fit, filter(team_games, season == s))
+}) |> list_rbind()
+
+full_fit <- fit_expectation(filter(team_games, season != current_season))
+current  <- predict_expectation(full_fit, filter(team_games, season == current_season))
+```
+
+```{r}
+#| label: tbl-coef
+#| tbl-cap: "Model coefficients, fit on all past seasons"
+#| echo: true
+
+tibble(Term = names(full_fit$win),
+       `Chance to win (logit)` = round(full_fit$win, 4),
+       `Second-half margin (points)` = round(full_fit$margin, 4)) |>
+  kable()
+```
+
+The negative halftime coefficient in the margin model of @tbl-coef was the most informative result of this step. Teams which trail at the half tend to *win* the second half, because a large lead usually shrinks. A simple rule which treats the second half as half of a normal game would therefore expect too few comebacks.
+
+## Checking the Expectation
+
+Before any team is judged against the expectation, the expectation itself is checked: trailing teams are grouped by how far they trailed, and the actual win rate is compared with the expected win rate.
+
+```{r}
+#| label: calibration-data
+#| echo: true
+
+calibration <- bind_rows(mutate(past, period = "Past seasons"),
+                         mutate(current, period = "2026-27")) |>
+  filter(state == "trailing") |>
+  mutate(deficit = cut(-ht_margin, c(1, 6, 11, 16, Inf), right = FALSE,
+                       labels = c("1-5", "6-10", "11-15", "16+")),
+         period = factor(period, c("Past seasons", "2026-27"))) |>
+  group_by(period, deficit) |>
+  summarise(games = n(), Actual = mean(win), Expected = mean(p_win), .groups = "drop")
+```
+
+```{r}
+#| label: fig-calibration
+#| fig-cap: "Actual and expected comeback rate by halftime deficit"
+#| fig-width: 9
+#| echo: true
+
+calibration |>
+  pivot_longer(c(Actual, Expected), names_to = "type", values_to = "rate") |>
+  ggplot(aes(deficit, rate, fill = type)) +
+  geom_col(position = position_dodge(0.8), width = 0.75) +
+  geom_text(aes(label = scales::percent(rate, 1)), position = position_dodge(0.8),
+            vjust = -0.4, size = 3.2) +
+  facet_wrap(~period) +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.12))) +
+  scale_fill_manual(values = c(Actual = "#1d428a", Expected = "#c8102e"), name = NULL) +
+  labs(title = "Comebacks happen about as often as expected",
+       subtitle = "Win rate of teams trailing at halftime",
+       x = "Halftime deficit (points)", y = "Comeback win rate", caption = data_source) +
+  theme_standard()
+```
+
+```{r}
+#| label: tbl-calibration
+#| tbl-cap: "Comeback rates by halftime deficit"
+#| echo: true
+
+calibration |>
+  mutate(across(c(Actual, Expected), \(x) scales::percent(x, 0.1))) |>
+  rename(Period = period, Deficit = deficit, Games = games) |>
+  kable()
+```
+
+@fig-calibration shows that the expected and actual rates are very close across past seasons. The current season has far fewer games, so larger gaps are to be expected.
+
+## Visualizing Team Results
+
+With the expectation checked, each team's comeback record can be summarised as wins minus expected wins. A positive value means a team has come back more often than a team of its strength, facing those deficits, would be expected to.
+
+```{r}
+#| label: team-measures
+#| echo: true
+
+trailing_now <- current |>
+  filter(state == "trailing") |>
+  group_by(team) |>
+  summarise(games = n(), wins = sum(win), expected = sum(p_win),
+            over = wins - expected, .groups = "drop") |>
+  arrange(desc(over))
+```
+
+```{r}
+#| label: fig-teams
+#| fig-cap: "2026-27 comeback wins minus expected, by team"
+#| fig-height: 8
+#| echo: true
+
+trailing_now |>
+  ggplot(aes(over, reorder(team, over), fill = over > 0)) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = paste0(wins, "/", games), hjust = if_else(over > 0, -0.15, 1.15)),
+            size = 3.2) +
+  scale_fill_manual(values = c(`TRUE` = "#1d428a", `FALSE` = "#c8102e")) +
+  scale_x_continuous(expand = expansion(mult = 0.15)) +
+  labs(title = "Some teams look like comeback teams so far",
+       subtitle = "Labels show comeback wins / games trailed at half",
+       x = "Wins minus expected wins", y = NULL, caption = data_source) +
+  theme_standard()
+```
+
+## Testing Whether It Is a Team Trait
+
+@fig-teams will always have a top and a bottom, even if every team were identical. The question is whether a team's place in it repeats. To test this, each team's games in a season are numbered in date order and split into odd and even halves. If comeback ability is a real trait, a team which does well in its odd games should also do well in its even games. The correlation between the two halves is computed at increasing numbers of games, with 1,000 bootstrap resamples for a 95% interval. A correlation of at least 0.5 is treated as an early read, and at least 0.7 as reliable enough to rank teams.
+
+```{r}
+#| label: reliability-function
+#| echo: true
+#| code-fold: true
+#| code-summary: "Show the split_half() function"
+
+split_half <- function(df, grid, boot = 1000, seed = 380) {
+  halves <- df |>
+    arrange(key, game_date, game_id) |>
+    group_by(key) |>
+    mutate(half = if_else(row_number() %% 2 == 1, "A", "B")) |>
+    group_by(key, half) |>
+    mutate(n = row_number(), avg = cummean(value)) |>
+    ungroup()
+  wide <- halves |>
+    select(key, half, n, avg) |>
+    pivot_wider(names_from = half, values_from = avg) |>
+    filter(!is.na(A), !is.na(B))
+  keys <- unique(halves$key)
+  set.seed(seed)
+  draws <- replicate(boot, sample(keys, replace = TRUE), simplify = FALSE)
+  map(grid, \(g) {
+    at <- wide |> filter(n == g)
+    if (nrow(at) < 30) return(NULL)
+    idx <- setNames(seq_len(nrow(at)), at$key)
+    rb <- vapply(draws, \(d) {
+      i <- idx[d]; i <- i[!is.na(i)]
+      cor(at$A[i], at$B[i])
+    }, numeric(1))
+    tibble(n = g, team_seasons = nrow(at), r = cor(at$A, at$B),
+           lo = quantile(rb, 0.025, na.rm = TRUE, names = FALSE),
+           hi = quantile(rb, 0.975, na.rm = TRUE, names = FALSE))
+  }) |> list_rbind()
+}
+```
+
+Four measures are tested: comeback wins and second-half margin, each for teams trailing at the half and for teams leading at the half. A temporary table of every combination was constructed so that the same function could be applied to all four.
+
+```{r}
+#| label: reliability
+#| echo: true
+#| warning: false
+
+measures <- expand_grid(state = c("trailing", "leading"),
+                        measure = c("Wins minus expected", "Second-half margin minus expected"))
+
+values_for <- function(state_name, measure_name) {
+  past |>
+    filter(state == state_name) |>
+    mutate(key = paste(season, team),
+           value = if (measure_name == "Wins minus expected") win - p_win else sh_margin - exp_sh) |>
+    select(key, game_date, game_id, value)
+}
+
+reliability <- measures |>
+  mutate(curve = map2(state, measure, \(s, m) split_half(values_for(s, m), 1:30))) |>
+  unnest(curve)
+```
+
+```{r}
+#| label: fig-reliability
+#| fig-cap: "Split-half reliability of team comeback measures"
+#| fig-height: 6
+#| fig-width: 9
+#| echo: true
+
+reliability |>
+  mutate(state = str_to_title(state)) |>
+  ggplot(aes(n, r)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.2, fill = "#1d428a") +
+  geom_line(linewidth = 1, colour = "#1d428a") +
+  geom_hline(yintercept = c(0.5, 0.7), linetype = "dashed", colour = "#c8102e") +
+  geom_hline(yintercept = 0, colour = "grey50") +
+  facet_grid(state ~ measure) +
+  coord_cartesian(ylim = c(-0.4, 1)) +
+  labs(title = "No measure reaches the bar for repeatability",
+       subtitle = "Dashed lines mark 0.5 and 0.7; bands are 95% intervals",
+       x = "Games in each half", y = "Correlation between halves", caption = data_source) +
+  theme_standard()
+```
+
+```{r}
+#| label: tbl-reliability
+#| tbl-cap: "Highest split-half correlation reached by each measure"
+#| echo: true
+
+best <- reliability |>
+  group_by(State = str_to_title(state), Measure = measure) |>
+  slice_max(r, n = 1) |>
+  ungroup()
+
+best |>
+  transmute(State, Measure, `Highest r` = round(r, 2), `Games per half` = n,
+            `95% interval` = sprintf("%.2f to %.2f", lo, hi), `Team-seasons` = team_seasons) |>
+  kable()
+```
+
+A second test asks whether a team's full-season value carries into its next season. The 2018-19 and 2020-21 seasons are not treated as consecutive because of the season left out between them.
+
+```{r}
+#| label: tbl-season
+#| tbl-cap: "Season to season correlation"
+#| echo: true
+
+season_values <- measures |>
+  mutate(v = map2(state, measure, \(s, m) values_for(s, m) |>
+                    group_by(key) |> summarise(value = mean(value)))) |>
+  unnest(v) |>
+  separate(key, c("season", "team"), sep = " ", convert = TRUE)
+
+season_pairs <- season_values |>
+  inner_join(season_values |> mutate(season = season - 1L) |> rename(next_value = value),
+             by = c("state", "measure", "season", "team"))
+
+season_r <- season_pairs |>
+  group_by(State = str_to_title(state), Measure = measure) |>
+  summarise(Pairs = n(), r = cor(value, next_value), .groups = "drop")
+
+season_r |> mutate(r = round(r, 2)) |> kable()
+```
+
+## Comparing the Current Season with Chance
+
+The last test simulates the 2026-27 season 1,000 times. In each simulation, every trailing game is decided only by its expected chance to win, so no team has any comeback ability at all. The gap between the best and worst team in those simulations shows how large a gap chance alone produces.
+
+```{r}
+#| label: simulation
+#| echo: true
+
+games_now <- current |> filter(state == "trailing")
+set.seed(380)
+sim_gap <- replicate(1000, {
+  wins <- rbinom(nrow(games_now), 1, games_now$p_win)
+  diff(range(rowsum(wins - games_now$p_win, games_now$team)))
+})
+real_gap <- diff(range(trailing_now$over))
+```
+
+```{r}
+#| label: fig-chance
+#| fig-cap: "Best-to-worst team gap: real season against chance"
+#| echo: true
+
+tibble(gap = sim_gap) |>
+  ggplot(aes(gap)) +
+  geom_histogram(binwidth = 0.25, fill = "#1d428a", alpha = 0.85) +
+  geom_vline(xintercept = real_gap, colour = "#c8102e", linewidth = 1.3) +
+  annotate("text", x = real_gap, y = Inf, label = " 2026-27 actual", hjust = 0, vjust = 2,
+           colour = "#c8102e", fontface = "bold") +
+  labs(title = "The real gap between teams looks like chance",
+       subtitle = "1,000 simulated seasons with no comeback ability",
+       x = "Best team minus worst team (wins over expected)", y = "Simulated seasons",
+       caption = data_source) +
+  theme_standard()
+```
+
+# Findings and Recommendations
+
+First, the expectation holds up. Across past seasons, trailing teams won `r scales::percent(mean(past$win[past$state == "trailing"]), 0.1)` of games against an expected `r scales::percent(mean(past$p_win[past$state == "trailing"]), 0.1)`. In 2026-27 the figures are `r scales::percent(mean(games_now$win), 0.1)` actual and `r scales::percent(mean(games_now$p_win), 0.1)` expected.
+
+Second, comeback performance does not repeat within a season. The highest split-half correlation reached by any of the four measures, at any number of games, was `r sprintf("%.2f", max(best$r))`, which is below the 0.5 bar for even an early read. The season to season correlations in @tbl-season range from `r sprintf("%.2f", min(season_r$r))` to `r sprintf("%.2f", max(season_r$r))`, which is close to no relationship at all.
+
+Third, the current gap between teams is ordinary. The best and worst teams in 2026-27 are separated by `r sprintf("%.1f", real_gap)` wins over expected, while seasons simulated from chance alone had a median gap of `r sprintf("%.1f", median(sim_gap))`, and `r scales::percent(mean(sim_gap >= real_gap), 1)` of them had a gap at least as large.
+
+Last, the answer to the professor's question is that no team can be shown to be more likely to come back from a halftime deficit beyond what its strength, the size of the deficit and home court already explain.
+
+Recommendations for extending this work include testing a richer pre-game strength rating than Elo, accounting for who has possession to begin the third quarter, and accounting for injuries. None of these were measured here and they would be a reasonable direction for future investigation.
+
+## AI Disclosure and Citation
+
+Claude (Anthropic), through Claude Code, was used to draft the code and prose of this document, prior to human review, editing, and confirmation. Research ideas came from discussions between KH and AC.
+
+Anthropic. (2026). *Claude Code* \[Large language model\]. https://claude.com/claude-code
+
+Gilani, S. (n.d.). *hoopR-nba-data* \[Data set\]. SportsDataverse. https://github.com/sportsdataverse/hoopR-nba-data
